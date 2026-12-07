@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import io
+import re
 import sys
 import time
 from datetime import date
 from pathlib import Path
+from urllib.parse import urljoin
 
 import pandas as pd
 import requests
@@ -29,10 +31,12 @@ WATCHLIST = ROOT / "watchlist.txt"
 TOP_N = 300
 CHUNK = 50          # yfinance に一度に渡す銘柄数
 SLEEP = 2           # チャンクごとの待ち時間（秒）
-JPX_LIST_URL = (
-    "https://www.jpx.co.jp/markets/statistics-equities/misc/"
-    "tvdivq0000001vg2-att/data_j.xls"
-)
+JPX_PAGE_URL = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
+JPX_FALLBACK_URLS = [
+    "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx",
+    "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
+]
+HEADERS = {"User-Agent": "Mozilla/5.0 (jp-stock-data; personal research)"}
 COLS = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
 
@@ -44,9 +48,28 @@ def log(msg: str) -> None:
 
 def load_jpx_prime() -> pd.DataFrame:
     """JPX の上場銘柄一覧からプライム（内国株式）を取り出す。"""
-    res = requests.get(JPX_LIST_URL, timeout=60)
-    res.raise_for_status()
-    df = pd.read_excel(io.BytesIO(res.content), dtype=str)
+    urls = list(JPX_FALLBACK_URLS)
+    try:
+        page = requests.get(JPX_PAGE_URL, headers=HEADERS, timeout=60)
+        page.raise_for_status()
+        found = re.findall(r'href="([^"]*data_j\.xlsx?)"', page.text)
+        urls = [urljoin(JPX_PAGE_URL, u) for u in found] + urls
+    except Exception as e:  # noqa: BLE001
+        log(f"  一覧ページの取得に失敗: {e}")
+
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=60)
+            res.raise_for_status()
+            log(f"  {url}")
+            df = pd.read_excel(io.BytesIO(res.content), dtype=str)
+            break
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            log(f"  失敗 {url}: {e}")
+    else:
+        raise RuntimeError(f"JPX の銘柄一覧を取得できませんでした: {last_err}")
     df = df[df["市場・商品区分"] == "プライム（内国株式）"]
     out = pd.DataFrame({
         "code": df["コード"].str.strip(),
