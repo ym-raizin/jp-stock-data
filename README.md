@@ -9,3 +9,9 @@
 
 価格は yfinance（Yahoo Finance）から取得。株式分割は調整済み、配当は AdjClose のみに反映。
 個人の検証用データです。投資助言ではありません。
+
+## 銘柄選定とバックテスト
+- `scripts/strategy.py` … 切り口のルール（選定とバックテストで共通）
+- `scripts/screen.py` … 毎日の終値から候補を `data/picks/latest.csv` に出力（Actions が自動実行）
+- `scripts/backtest.py` … 10年分でのバックテストとランダム選定との比較
+  - 開発期間 2017-06〜2023-12 で条件を作る。2024年以降（封印期間）は `--holdout` で最後に1回だけ確かめる
