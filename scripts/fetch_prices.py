@@ -14,10 +14,12 @@ import io
 import re
 import sys
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
+import jpholiday
 import pandas as pd
 import requests
 import yfinance as yf
@@ -38,6 +40,24 @@ JPX_FALLBACK_URLS = [
 ]
 HEADERS = {"User-Agent": "Mozilla/5.0 (jp-stock-data; personal research)"}
 COLS = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
+
+# 当日の足が Yahoo に載るまで待つ設定
+MAX_ATTEMPTS = 7       # 取得の試行回数（1回目＋再試行6回）
+RETRY_WAIT = 15 * 60   # 再試行までの待ち時間（秒）
+STALE_LIMIT = 0.5      # 当日の行が無い銘柄がこの割合を超えたら「未反映」とみなす
+
+
+def today_jst() -> date:
+    return datetime.now(ZoneInfo("Asia/Tokyo")).date()
+
+
+def is_trading_day(d: date) -> bool:
+    """東証の営業日か（土日・祝日・12/31〜1/3 を除く）。"""
+    if d.weekday() >= 5 or jpholiday.is_holiday(d):
+        return False
+    if (d.month, d.day) in {(12, 31), (1, 1), (1, 2), (1, 3)}:
+        return False
+    return True
 
 
 def log(msg: str) -> None:
@@ -93,6 +113,8 @@ def read_watchlist() -> list[str]:
 def download(tickers: list[str], **kwargs) -> dict[str, pd.DataFrame]:
     """yfinance でまとめて取得し、{ticker: DataFrame} で返す。"""
     out: dict[str, pd.DataFrame] = {}
+    today = pd.Timestamp(today_jst())
+    nan_today = 0   # 当日の行はあるが終値が空（未確定）だった銘柄数
     for i in range(0, len(tickers), CHUNK):
         chunk = tickers[i:i + CHUNK]
         try:
@@ -109,12 +131,17 @@ def download(tickers: list[str], **kwargs) -> dict[str, pd.DataFrame]:
             except KeyError:
                 continue
             df = df.rename(columns={"Adj Close": "AdjClose"})
-            df = df[[c for c in COLS if c in df.columns]].dropna(subset=["Close"])
+            df = df[[c for c in COLS if c in df.columns]]
+            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+            if today in df.index and bool(df.loc[[today], "Close"].isna().all()):
+                nan_today += 1
+            df = df.dropna(subset=["Close"])
             if not df.empty:
-                df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
                 df.index.name = "Date"
                 out[t] = df
         time.sleep(SLEEP)
+    if nan_today:
+        log(f"  当日 {today.date()} の行はあるが終値が空: {nan_today} 銘柄")
     return out
 
 
@@ -206,8 +233,44 @@ def main() -> None:
 
     tickers = {c: f"{c}.T" for c in uni["code"]}
     tickers["N225"] = "^N225"
-    update_prices(tickers)
-    log("完了")
+
+    today = today_jst()
+    if not is_trading_day(today):
+        update_prices(tickers)
+        log(f"{today} は休場日のため、当日分の確認はしない。完了")
+        return
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        update_prices(tickers)
+        stale = stale_tickers(tickers, today)
+        log(f"[{attempt}/{MAX_ATTEMPTS}] {datetime.now(ZoneInfo('Asia/Tokyo')):%H:%M} "
+            f"当日 {today} の行が無い銘柄: {len(stale)}/{len(tickers)}")
+        if len(stale) <= len(tickers) * STALE_LIMIT:
+            if stale:
+                log(f"  当日分が無い銘柄（一部）: {', '.join(stale[:20])}")
+            log("完了")
+            return
+        if attempt < MAX_ATTEMPTS:
+            log(f"  当日分が未反映。{RETRY_WAIT // 60}分待って取り直す")
+            time.sleep(RETRY_WAIT)
+
+    # 取得できた分は保存したうえで、ジョブを失敗させて気づけるようにする
+    log(f"::error::{today} の株価が {MAX_ATTEMPTS} 回試しても反映されなかった")
+    sys.exit(1)
+
+
+def stale_tickers(tickers: dict[str, str], today: date) -> list[str]:
+    """最終行の日付が today より前の銘柄を返す。"""
+    stale = []
+    for k in tickers:
+        path = PRICES / f"{k}.csv"
+        if not path.exists():
+            stale.append(k)
+            continue
+        last = path.read_text(encoding="utf-8").rstrip().rsplit("\n", 1)[-1].split(",", 1)[0]
+        if last < today.isoformat():
+            stale.append(k)
+    return stale
 
 
 if __name__ == "__main__":
