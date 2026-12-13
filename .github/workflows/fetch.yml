@@ -2,7 +2,10 @@ name: fetch-prices
 
 on:
   schedule:
-    - cron: "13 9 * * 1-5"  # 平日 18:13 JST（毎時0分は混むので避ける）
+    # GitHubの予約実行は混雑で遅れることがあるので、16:30 に取得し、18:30 にもう一度念のため取得する
+    # （19:46 の判定タスクに間に合わせるため。変更がなければコミットしない）
+    - cron: "30 7 * * 1-5"   # 平日 16:30 JST（UTC 7:30）
+    - cron: "30 9 * * 1-5"   # 平日 18:30 JST（UTC 9:30）
   workflow_dispatch:          # 手動実行ボタン
     inputs:
       reselect:
@@ -20,7 +23,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 150  # 当日分が出るまで最大7回・15分おきに取り直すため
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -32,8 +35,6 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Fetch prices
-        id: fetch
-        continue-on-error: true  # 未反映で失敗しても、取れた分は下で保存する
         run: |
           if [ "${{ inputs.reselect }}" = "true" ]; then
             python scripts/fetch_prices.py --reselect
@@ -55,9 +56,3 @@ jobs:
             git commit -m "data: $(TZ=Asia/Tokyo date +%F)"
             git push
           fi
-
-      - name: Fail if today's prices are missing
-        if: steps.fetch.outcome == 'failure'
-        run: |
-          echo "::error::当日の株価が反映されないまま終わった（Fetch prices のログを確認）"
-          exit 1
