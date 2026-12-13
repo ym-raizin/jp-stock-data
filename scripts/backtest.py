@@ -8,7 +8,8 @@
 売買の判定は仮想売買ルールと同じ:
   毎週の最終営業日の終値で計画 → 翌営業日から有効。安値<=買値で約定（寄りが下なら寄り）。
   10営業日で約定しなければ不成立。利確と損切りが同じ日なら損切り。寄りが損切り以下なら寄りで決済。
-  約定日に安値が損切り以下なら損切り。最大保有20営業日で終値手仕舞い。
+  約定日に安値が損切り以下なら損切り。約定日の利確はなし。最大保有20営業日で終値手仕舞い。
+  厳しめ条件（ルール17）: 指値は0.1%以上突き抜けた日だけ約定、損切りはさらに0.4%滑る。
 """
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ import strategy as st  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 PRICES = ROOT / "data" / "prices"
 MAX_WAIT, MAX_HOLD, COST = 10, 20, 0.002   # COST = 往復手数料・スリッページの想定
+# 厳しめ条件（ルール17）: 安値が指値を STRICT 以上突き抜けた日だけ約定 / 損切りはさらに STOP_SLIP 滑る
+STRICT, STOP_SLIP = 0.001, 0.004
 DEV = ("2017-06-01", "2023-12-31")
 HOLDOUT = ("2024-01-01", "2100-01-01")
 
@@ -32,18 +35,18 @@ HOLDOUT = ("2024-01-01", "2100-01-01")
 def simulate(df, si, buy, tp, stop):
     o, h, l, c = (df[k].values for k in ("Open", "High", "Low", "Close"))
     n = len(df)
-    fi = next((i for i in range(si, min(si + MAX_WAIT, n)) if l[i] <= buy), None)
+    fi = next((i for i in range(si, min(si + MAX_WAIT, n)) if l[i] < buy * (1 - STRICT)), None)
     if fi is None:
         return {"status": "不成立" if si + MAX_WAIT <= n else "未確定"}
     fp = min(o[fi], buy)
 
     def res(xi, xp, s):
+        if s == "損切り":
+            xp = xp * (1 - STOP_SLIP)
         return {"status": s, "fill_date": df.index[fi], "exit_date": df.index[xi], "fill": fp,
                 "exit": xp, "ret": xp / fp - 1, "hold": xi - fi}
     if l[fi] <= stop:
         return res(fi, o[fi] if o[fi] <= stop else stop, "損切り")
-    if h[fi] >= tp and o[fi] < buy:
-        return res(fi, tp, "利確")
     for i in range(fi + 1, min(fi + 1 + MAX_HOLD, n)):
         if o[i] <= stop:
             return res(i, o[i], "損切り")
