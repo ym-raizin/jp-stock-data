@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main   # 順番待ちや再実行でも、常に最新の main から始める
 
       - uses: actions/setup-python@v6
         with:
@@ -54,5 +56,7 @@ jobs:
             echo "変更なし"
           else
             git commit -m "data: $(TZ=Asia/Tokyo date +%F)"
-            git push
+            # 先に別の更新が入っていたら取り込んでから送る（同じ行がぶつかったら今回取得した値を優先）
+            git pull --rebase -X theirs origin main
+            git push origin HEAD:main
           fi
