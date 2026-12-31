@@ -37,6 +37,8 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Fetch prices
+        id: fetch
+        continue-on-error: true   # 今日の株価がそろわなくても、取れた分はコミットしてから最後に失敗にする
         run: |
           if [ "${{ inputs.reselect }}" = "true" ]; then
             python scripts/fetch_prices.py --reselect
@@ -45,9 +47,11 @@ jobs:
           fi
 
       - name: Screen candidates
+        if: always()
         run: python scripts/screen.py
 
       - name: Commit
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -60,3 +64,9 @@ jobs:
             git pull --rebase -X theirs origin main
             git push origin HEAD:main
           fi
+
+      - name: Fail if today's prices are missing
+        if: steps.fetch.outcome == 'failure'
+        run: |
+          echo "今日の株価がそろいませんでした（Yahooの反映遅れかアクセス制限）。少し時間をおいて手動で実行してください。"
+          exit 1
