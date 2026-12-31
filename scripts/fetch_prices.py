@@ -14,12 +14,13 @@ import io
 import re
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin
 
 import pandas as pd
 import requests
+import jpholiday
 import yfinance as yf
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +32,11 @@ WATCHLIST = ROOT / "watchlist.txt"
 TOP_N = 300
 CHUNK = 50          # yfinance に一度に渡す銘柄数
 SLEEP = 2           # チャンクごとの待ち時間（秒）
+CHUNK_RETRIES = 3   # チャンクの半分以上が取れなかったときの取り直し回数（アクセス制限対策）
+FRESH_RETRIES = 3   # 今日の株価がまだ入っていないときの取り直し回数
+FRESH_WAIT = 600    # その間隔（秒）
+FRESH_RATIO = 0.9   # 銘柄の何割に今日の行があれば「更新できた」とみなすか
+JST = timezone(timedelta(hours=9))
 JPX_PAGE_URL = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
 JPX_FALLBACK_URLS = [
     "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx",
@@ -95,27 +101,41 @@ def download(tickers: list[str], **kwargs) -> dict[str, pd.DataFrame]:
     out: dict[str, pd.DataFrame] = {}
     for i in range(0, len(tickers), CHUNK):
         chunk = tickers[i:i + CHUNK]
-        try:
-            raw = yf.download(
-                chunk, group_by="ticker", auto_adjust=False,
-                threads=True, progress=False, **kwargs,
-            )
-        except Exception as e:  # noqa: BLE001
-            log(f"  download error ({chunk[0]}..): {e}")
-            continue
-        for t in chunk:
-            try:
-                df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
-            except KeyError:
-                continue
-            df = df.rename(columns={"Adj Close": "AdjClose"})
-            df = df[[c for c in COLS if c in df.columns]].dropna(subset=["Close"])
-            if not df.empty:
-                df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-                df.index.name = "Date"
-                out[t] = df
+        for attempt in range(CHUNK_RETRIES + 1):
+            got = _download_chunk(chunk, out, **kwargs)
+            if got * 2 >= len(chunk) or attempt == CHUNK_RETRIES:
+                break
+            wait = 30 * (attempt + 1)
+            log(f"  {chunk[0]}.. は {got}/{len(chunk)} 銘柄しか取れず。{wait}秒待って取り直し")
+            time.sleep(wait)
         time.sleep(SLEEP)
     return out
+
+
+def _download_chunk(chunk: list[str], out: dict[str, pd.DataFrame], **kwargs) -> int:
+    """1チャンク分を取得して out に入れ、取れた銘柄数を返す。"""
+    try:
+        raw = yf.download(
+            chunk, group_by="ticker", auto_adjust=False,
+            threads=True, progress=False, **kwargs,
+        )
+    except Exception as e:  # noqa: BLE001
+        log(f"  download error ({chunk[0]}..): {e}")
+        return 0
+    got = 0
+    for t in chunk:
+        try:
+            df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
+        except KeyError:
+            continue
+        df = df.rename(columns={"Adj Close": "AdjClose"})
+        df = df[[c for c in COLS if c in df.columns]].dropna(subset=["Close"])
+        if not df.empty:
+            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+            df.index.name = "Date"
+            out[t] = df
+            got += 1
+    return got
 
 
 def select_universe() -> pd.DataFrame:
@@ -226,8 +246,48 @@ def main() -> None:
 
     tickers = {c: f"{c}.T" for c in uni["code"]}
     tickers["N225"] = "^N225"
-    update_prices(tickers)
-    log("完了")
+    today = datetime.now(JST).date()
+    if not is_market_day(today):
+        log(f"{today} は東証の休場日なので、念のため取得だけして終わる")
+        update_prices(tickers)
+        log("完了")
+        return
+
+    for attempt in range(FRESH_RETRIES + 1):
+        update_prices(tickers)
+        n225_ok, ratio = freshness(tickers, today)
+        log(f"今日（{today}）の行: 日経平均={'あり' if n225_ok else 'なし'} / 銘柄 {ratio:.0%}")
+        if n225_ok and ratio >= FRESH_RATIO:
+            log("完了")
+            return
+        if attempt < FRESH_RETRIES:
+            log(f"まだ今日の株価がそろっていないので、{FRESH_WAIT // 60}分待って取り直す（{attempt + 1}/{FRESH_RETRIES}）")
+            time.sleep(FRESH_WAIT)
+
+    # 取り直してもそろわなければ、失敗としてActionsを赤にする（GitHubからメールが届く）
+    log("今日の株価がそろわないまま終了。Yahooの反映遅れかアクセス制限の可能性")
+    sys.exit(1)
+
+
+def is_market_day(d: date) -> bool:
+    """東証の営業日か（土日・祝日・年末年始 12/31〜1/3 を除く）。"""
+    if d.weekday() >= 5 or jpholiday.is_holiday(d):
+        return False
+    return not ((d.month == 12 and d.day == 31) or (d.month == 1 and d.day <= 3))
+
+
+def freshness(tickers: dict[str, str], today: date) -> tuple[bool, float]:
+    """日経平均に今日の行があるかと、銘柄のうち今日の行がある割合。"""
+    def last_date(name: str):
+        p = PRICES / f"{name}.csv"
+        if not p.exists():
+            return None
+        last = p.read_text(encoding="utf-8").rstrip().rsplit("\n", 1)[-1]
+        return last.split(",", 1)[0]
+    t = today.strftime("%Y-%m-%d")
+    stocks = [k for k in tickers if k != "N225"]
+    fresh = sum(1 for k in stocks if last_date(k) == t)
+    return last_date("N225") == t, fresh / max(len(stocks), 1)
 
 
 if __name__ == "__main__":
